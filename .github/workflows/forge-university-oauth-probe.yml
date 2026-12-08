@@ -1,0 +1,40 @@
+name: Diagnose Forge University public OAuth
+on:
+  push:
+    branches: [ops/forge-university-configure-20261208]
+    paths: ['.github/workflows/forge-university-oauth-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe public endpoints with no credentials
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.error, json, re, socket, ssl
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          origin='https://university.ulisesfrias.com'
+          endpoints=[('/', 'GET'),('/api/mcp','GET'),('/api/mcp','POST'),('/.well-known/oauth-protected-resource','GET'),('/.well-known/oauth-protected-resource/api/mcp','GET'),('/.well-known/oauth-authorization-server','GET'),('/.well-known/oauth-authorization-server/api/mcp','GET')]
+          for url, method in [(origin+p,m) for p,m in endpoints]+[('https://forge-university.pages.dev/','GET'),('https://forge-university.pages.dev/api/workspace','GET')]:
+              try:
+                  req=urllib.request.Request(url,method=method,data=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"public-probe","version":"1"}}}' if method=='POST' else None,headers={'User-Agent':'ForgeUniversityDeploymentProbe/1.0','Accept':'application/json, text/event-stream','Content-Type':'application/json'})
+                  try:
+                      res=opener.open(req,timeout=15)
+                  except urllib.error.HTTPError as e: res=e
+                  raw=res.read(100000).decode('utf-8','replace')
+                  from urllib.parse import urlparse
+                  loc=res.headers.get('Location','')
+                  challenge=res.headers.get('WWW-Authenticate','')
+                  meta=re.search(r'resource_metadata="([^"]+)"',challenge)
+                  try: data=json.loads(raw)
+                  except ValueError: data={}
+                  if not isinstance(data,dict): data={}
+                  title=re.search(r'<title[^>]*>([^<]{0,120})</title>',raw,re.I)
+                  markers=[m for m in ['cloudflare','access denied','just a moment','error 1020','error 1010','error 1015','request blocked','proxy','forbidden','sign in','login'] if m in raw.lower()]
+                  print(json.dumps({'url':url,'method':method,'status':res.code,'server':res.headers.get('Server'),'ray':res.headers.get('CF-Ray'),'mitigated':res.headers.get('cf-mitigated'),'location_host':urlparse(loc).hostname if loc else None,'challenge':bool(challenge),'metadata_url':meta.group(1) if meta else None,'title':title.group(1) if title else None,'markers':markers,'json_keys':list(data.keys()),'issuer':data.get('issuer'),'resource':data.get('resource'),'authorization_servers':data.get('authorization_servers'),'pkce':data.get('code_challenge_methods_supported'),'rfc9207':data.get('authorization_response_iss_parameter_supported')}))
+              except Exception as e: print(url,method,type(e).__name__)
+          PY
