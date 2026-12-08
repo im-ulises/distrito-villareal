@@ -1,0 +1,43 @@
+name: Probe Forge University public OAuth and origin
+on:
+  push:
+    branches: [ops/forge-university-configure-20261208]
+    paths: ['.github/workflows/forge-university-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Unauthenticated HTTPS probes (no secrets)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import urllib.request, urllib.error, urllib.parse, json, re, socket
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          origin='https://university.ulisesfrias.com'
+          for host in ('university.ulisesfrias.com','forge-university.pages.dev'):
+              try: print('DNS',host,'resolved',bool(socket.getaddrinfo(host,443)))
+              except OSError: print('DNS',host,'failed')
+          cases=[('root',origin+'/','GET','text/html',None),('workspace',origin+'/api/workspace','GET','application/json',None),('MCP GET',origin+'/api/mcp','GET','text/event-stream',None),('MCP POST',origin+'/api/mcp','POST','application/json, text/event-stream',{'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':'2025-03-26','capabilities':{},'clientInfo':{'name':'forge-check','version':'1'}}}),('resource path',origin+'/.well-known/oauth-protected-resource/api/mcp','GET','application/json',None),('resource root',origin+'/.well-known/oauth-protected-resource','GET','application/json',None),('issuer root',origin+'/.well-known/oauth-authorization-server','GET','application/json',None),('issuer path',origin+'/.well-known/oauth-authorization-server/api/mcp','GET','application/json',None),('legacy root','https://forge-university.pages.dev/','GET','text/html',None),('legacy API','https://forge-university.pages.dev/api/workspace','GET','application/json',None)]
+          for label,url,method,accept,data in cases:
+              headers={'Accept':accept,'User-Agent':'ForgeUniversityVerification/1.0','Content-Type':'application/json'}
+              req=urllib.request.Request(url,method=method,data=json.dumps(data).encode() if data else None,headers=headers)
+              try:
+                  try:
+                      with opener.open(req,timeout=12) as r: status,h,body=r.status,r.headers,r.read(100000)
+                  except urllib.error.HTTPError as e: status,h,body=e.code,e.headers,e.read(100000)
+                  auth=h.get('WWW-Authenticate',''); loc=h.get('Location','')
+                  print(label,'HTTP',status,'server',h.get('server','none'),'type',h.get('content-type','none'),'challenge',bool(auth),'redirect host',urllib.parse.urlsplit(loc).hostname,'mitigation',h.get('cf-mitigated','none'),'cloudflare ray',bool(h.get('cf-ray')))
+                  try: d=json.loads(body)
+                  except (ValueError,UnicodeError): d={}
+                  if isinstance(d,dict) and ('issuer' in d or 'authorization_servers' in d):
+                      print('METADATA',json.dumps({k:d[k] for k in ('issuer','resource','authorization_servers','authorization_endpoint','token_endpoint','registration_endpoint','code_challenge_methods_supported','authorization_response_iss_parameter_supported') if k in d}))
+                  else:
+                      s=body.decode('utf-8','replace')
+                      title=re.search(r'<title[^>]*>(.*?)</title>',s,re.I|re.S)
+                      print('response markers',{'access':bool(re.search(r'cloudflare access|cloudflare zero trust',s,re.I)),'challenge':bool(re.search(r'just a moment|attention required',s,re.I)),'error1020':'1020' in s,'error1000':'1000' in s,'title':re.sub(r'[^a-zA-Z0-9 ._-]','',title.group(1))[:100] if title else None})
+              except OSError as e: print(label,'network failure',type(e).__name__)
+          PY
