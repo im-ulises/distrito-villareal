@@ -1,0 +1,94 @@
+name: Configure Forge University infrastructure
+on:
+  push:
+    branches: [ops/forge-university-configure-20261208]
+    paths: ['.github/workflows/forge-university-configure.yml']
+permissions: {}
+concurrency:
+  group: forge-university-configuration
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Configure only the existing Forge University Pages project
+        env:
+          CF_TOKEN: ${{ secrets['api_cldflr'] }}
+          CF_ACCOUNT: ${{ secrets['CLFLR_AXLULISESFS'] }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error, re, sys
+          account = os.environ.get('CF_ACCOUNT','')
+          token = os.environ.get('CF_TOKEN','')
+          if account != '756a510f19b5f736d154fac36ff12749' or not token:
+              sys.exit('Missing credential or unexpected account; no mutation.')
+          base = 'https://api.cloudflare.com/client/v4/accounts/' + account
+          project_path = '/pages/projects/forge-university'
+          db_id = 'b4b796c5-dca0-4704-9120-c8663962729f'
+          app_id = 'f5bcf9ff-d07f-4556-8c94-7a67641fa7a0'
+          host = 'university.ulisesfrias.com'
+          class ApiError(Exception):
+              pass
+          def call(method,path,data=None):
+              body = json.dumps(data).encode() if data is not None else None
+              req = urllib.request.Request(base+path, data=body, method=method, headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as response:
+                      result=json.load(response)
+              except urllib.error.HTTPError as e:
+                  raise ApiError(str(e.code)) from None
+              if not result.get('success'):
+                  raise ApiError('unsuccessful response')
+              return result['result']
+          def require(condition,message):
+              if not condition:
+                  sys.exit(message)
+          try:
+              project=call('GET',project_path)
+              require(project.get('name')=='forge-university' and host in project.get('domains',[]) and project.get('production_branch')=='main','Project identity mismatch; no mutation.')
+              config=project['deployment_configs']['production']
+              bindings=config.get('d1_databases') or {}
+              env=config.get('env_vars') or {}
+              require(not bindings or bindings=={'DB':{'id':db_id}},'Unexpected existing bindings; no mutation.')
+              require(not env,'Unexpected existing environment variables; no mutation.')
+              db=call('GET','/d1/database/'+db_id)
+              require(db.get('name')=='forge-university' and db.get('uuid')==db_id,'Database identity mismatch; no mutation.')
+              print('Verified existing Pages project and dedicated D1 database.')
+          except ApiError as e:
+              sys.exit('Read validation denied or failed: HTTP '+str(e))
+          patch={'d1_databases':{'DB':{'id':db_id}}}
+          configured=False
+          try:
+              app=call('GET','/access/apps/'+app_id)
+              policies=call('GET','/access/apps/'+app_id+'/policies')
+              organization=call('GET','/access/organizations')
+              require(app.get('domain')==host and app.get('type')=='self_hosted','Unexpected Access application; no mutation.')
+              require(len(policies)==1 and policies[0].get('decision')=='allow','Unexpected Access policy; no mutation.')
+              include=policies[0].get('include',[])
+              require(len(include)==1 and set(include[0])=={'email'} and not policies[0].get('require') and not policies[0].get('exclude'),'Expected exclusive email policy; no mutation.')
+              owner=include[0]['email']['email']
+              issuer=organization['auth_domain'].rstrip('/')
+              if not issuer.startswith('https://'):
+                  issuer='https://'+issuer
+              aud=app['aud']
+              require(re.fullmatch(r'https://[a-z0-9-]+\.cloudflareaccess\.com',issuer) and isinstance(aud,str) and len(aud)>20 and isinstance(owner,str) and '@' in owner,'Invalid Access metadata; no mutation.')
+              patch['env_vars']={k:{'type':'plain_text','value':v} for k,v in {'ACCESS_ISSUER':issuer,'ACCESS_AUD':aud,'OWNER_EMAIL':owner}.items()}
+              configured=True
+          except ApiError as e:
+              print('Access read not available (HTTP '+str(e)+'); configuring D1 binding only.')
+          try:
+              call('PATCH',project_path,{'deployment_configs':{'production':patch}})
+              actual=call('GET',project_path)['deployment_configs']['production']
+              require(actual.get('d1_databases',{}).get('DB',{}).get('id')==db_id,'Binding was not verified.')
+              print('Verified production DB binding.')
+              if configured:
+                  require(all(actual.get('env_vars',{}).get(k,{}).get('value')==v['value'] for k,v in patch['env_vars'].items()),'Access variables not verified.')
+                  print('Verified production Access variable configuration.')
+              else:
+                  print('Access variables remain pending.')
+          except ApiError as e:
+              sys.exit('Cloudflare configuration denied or failed: HTTP '+str(e))
+          print('No deployment, migration, data write, or other project change performed.')
+          PY
