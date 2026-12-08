@@ -1,0 +1,84 @@
+name: Bind Forge University MCP audience
+on:
+  push:
+    branches: [ops/forge-university-configure-20261208]
+    paths: ['.github/workflows/forge-university-mcp-audience.yml']
+permissions: {}
+concurrency:
+  group: forge-university-configuration
+  cancel-in-progress: false
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify owner-only MCP and bind its audience
+        env:
+          CF_TOKEN: ${{ secrets['api_cldflr'] }}
+          CF_ACCOUNT: ${{ secrets['CLFLR_AXLULISESFS'] }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, urllib.error, sys
+          account=os.environ.get('CF_ACCOUNT','')
+          token=os.environ.get('CF_TOKEN','')
+          if account!='756a510f19b5f736d154fac36ff12749' or not token:
+              sys.exit('Unexpected account or missing token.')
+          base='https://api.cloudflare.com/client/v4/accounts/'+account
+          project='/pages/projects/forge-university'
+          web='/access/apps/f5bcf9ff-d07f-4556-8c94-7a67641fa7a0'
+          mcp='/access/apps/13c4574f-099b-452a-9d52-29d3b26a21c8'
+          def call(method,path,data=None):
+              req=urllib.request.Request(base+path,data=json.dumps(data).encode() if data is not None else None,method=method,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      obj=json.load(r)
+              except urllib.error.HTTPError as e:
+                  sys.exit('Cloudflare API HTTP '+str(e.code))
+              if not obj.get('success'):
+                  sys.exit('Cloudflare API unsuccessful.')
+              return obj['result']
+          def require(v,message):
+              if not v: sys.exit(message)
+          web_app=call('GET',web)
+          mcp_app=call('GET',mcp)
+          require(web_app.get('domain')=='university.ulisesfrias.com' and mcp_app.get('domain')=='university.ulisesfrias.com/api/mcp','Access identity mismatch.')
+          require(mcp_app.get('aud') and mcp_app['aud']!=web_app.get('aud') and mcp_app.get('oauth_configuration',{}).get('enabled'),'Missing separate managed OAuth audience.')
+          w=call('GET',web+'/policies')
+          m=call('GET',mcp+'/policies')
+          require(len(w)==len(m)==1 and w[0]['decision']==m[0]['decision']=='allow' and w[0]['include']==m[0]['include'] and len(m[0]['include'])==1 and 'email' in m[0]['include'][0] and not m[0].get('exclude') and not m[0].get('require'),'Owner policy mismatch.')
+          p=call('GET',project)
+          require(p.get('name')=='forge-university' and 'university.ulisesfrias.com' in p.get('domains',[]),'Project identity mismatch.')
+          c=p['deployment_configs']['production']
+          require(c.get('d1_databases',{}).get('DB',{}).get('id')=='b4b796c5-dca0-4704-9120-c8663962729f','D1 binding mismatch.')
+          env=c.get('env_vars') or {}
+          require(set(env) in ({'ACCESS_AUD','ACCESS_ISSUER','OWNER_EMAIL'},{'ACCESS_AUD','ACCESS_ISSUER','OWNER_EMAIL','MCP_ACCESS_AUD'}),'Unexpected environment configuration.')
+          require(env['ACCESS_AUD'].get('value')==web_app['aud'] and env['OWNER_EMAIL'].get('value')==w[0]['include'][0]['email']['email'],'Owner variables mismatch.')
+          require('MCP_ACCESS_AUD' not in env or env['MCP_ACCESS_AUD'].get('value')==mcp_app['aud'],'Unexpected MCP audience.')
+          env['MCP_ACCESS_AUD']={'type':'plain_text','value':mcp_app['aud']}
+          call('PATCH',project,{'deployment_configs':{'production':{'env_vars':env}}})
+          actual=call('GET',project)['deployment_configs']['production']
+          require(actual.get('env_vars',{}).get('MCP_ACCESS_AUD',{}).get('value')==mcp_app['aud'] and actual.get('d1_databases',{}).get('DB',{}).get('id')=='b4b796c5-dca0-4704-9120-c8663962729f','Configuration verification failed.')
+          print('Verified separate owner-only MCP audience and retained DB binding.')
+          # Unauthenticated discovery requests never receive the API credential.
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def probe(url,method='GET'):
+              try:
+                  req=urllib.request.Request(url,method=method,headers={'Accept':'application/json'})
+                  with opener.open(req,timeout=15) as r:
+                      return r.status,r.headers,r.read(100000)
+              except urllib.error.HTTPError as e:
+                  return e.code,e.headers,e.read(100000)
+          origin='https://university.ulisesfrias.com'
+          code,headers,_=probe(origin+'/api/mcp','POST')
+          print('Unauthenticated MCP HTTP:',code,'OAuth challenge:',bool(headers.get('WWW-Authenticate')))
+          for path in ('/.well-known/oauth-protected-resource/api/mcp','/.well-known/oauth-authorization-server','/.well-known/oauth-authorization-server/api/mcp'):
+              code,headers,body=probe(origin+path)
+              try: data=json.loads(body)
+              except (ValueError,UnicodeError): data={}
+              if not isinstance(data,dict): data={}
+              print('Discovery',path,'HTTP',code,'resource metadata',bool(data.get('authorization_servers')),'issuer metadata',bool(data.get('issuer')),'PKCE S256','S256' in data.get('code_challenge_methods_supported',[]),'RFC9207',data.get('authorization_response_iss_parameter_supported') is True)
+          print('No deployment or initialization performed.')
+          PY
